@@ -48,6 +48,11 @@ CREATE TABLE IF NOT EXISTS holds (
     created_at   REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS holds_by_range ON holds(start_number, end_number);
+CREATE TABLE IF NOT EXISTS handover (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    final_number INTEGER NOT NULL,
+    created_at   REAL NOT NULL
+);
 """
 
 
@@ -69,6 +74,17 @@ class Hold:
     @property
     def size(self) -> int:
         return self.end - self.start + 1
+
+
+@dataclass(frozen=True)
+class Handover:
+    final_number: int
+    created_at: float
+
+    @property
+    def next_number(self) -> int:
+        """First cache number assigned to the new recorder's relative 0."""
+        return self.final_number + 1
 
 
 @dataclass(frozen=True)
@@ -323,6 +339,72 @@ class Store:
         )
         return _hold(rows[0]) if rows else None
 
+    def handover_row(self, conn: Optional[sqlite3.Connection] = None) -> Optional[Handover]:
+        if conn is None:
+            rows = self._read(
+                "SELECT final_number, created_at FROM handover WHERE id = 1"
+            )
+        else:
+            rows = conn.execute(
+                "SELECT final_number, created_at FROM handover WHERE id = 1"
+            ).fetchall()
+        return Store._handover_from_rows(rows)
+
+    @staticmethod
+    def _handover_row(conn: sqlite3.Connection) -> Optional[Handover]:
+        rows = conn.execute(
+            "SELECT final_number, created_at FROM handover WHERE id = 1"
+        ).fetchall()
+        return Store._handover_from_rows(rows)
+
+    @staticmethod
+    def _handover_from_rows(rows: Sequence) -> Optional[Handover]:
+        return Handover(final_number=rows[0][0], created_at=rows[0][1]) if rows else None
+
+    def handover(self) -> Optional[Handover]:
+        return self.handover_row()
+
+    def register_handover(self, final_number: int) -> Handover:
+        """Record the one-time recorder handover for this data volume.
+
+        ``final_number`` is the last segment number the retiring recorder ever
+        produced.  It must not be smaller than any old segment already in the
+        cache.  A second handover on the same volume is refused.
+        """
+        if final_number < 0:
+            raise ApiError(
+                422,
+                "invalid_final",
+                "handover final segment number must be >= 0",
+                final_number=final_number,
+            )
+        with self._transaction() as conn:
+            existing = self.handover_row(conn)
+            if existing is not None:
+                raise ApiError(
+                    409,
+                    "handover_already_recorded",
+                    "this data volume already completed a recorder handover;"
+                    " exactly one handover per volume is allowed",
+                    final_number=existing.final_number,
+                )
+            latest = conn.execute("SELECT MAX(number) FROM segments").fetchone()[0]
+            if latest is not None and final_number < latest:
+                raise ApiError(
+                    409,
+                    "final_below_recorded",
+                    f"handover final number {final_number} is smaller than segment"
+                    f" {latest} already stored from the old recorder",
+                    final_number=final_number,
+                    latest_recorded=latest,
+                )
+            now = time.time()
+            conn.execute(
+                "INSERT INTO handover(id, final_number, created_at) VALUES (1, ?, ?)",
+                (final_number, now),
+            )
+            return Handover(final_number=final_number, created_at=now)
+
     def snapshot(self) -> dict:
         with self._transaction() as conn:
             numbers = [
@@ -332,6 +414,7 @@ class Store:
                 "SELECT id, start_number, end_number, created_at FROM holds"
                 " ORDER BY created_at, id"
             ).fetchall()
+            handover = self.handover_row(conn)
             return {
                 "slot_count": self.slot_count,
                 "used_slots": len(numbers),
@@ -341,8 +424,19 @@ class Store:
                     "first": numbers[0] if numbers else None,
                     "last": numbers[-1] if numbers else None,
                 },
+                "handover": self._handover_view(handover),
                 "holds": [self._hold_view(conn, _hold(row)) for row in hold_rows],
             }
+
+    @staticmethod
+    def _handover_view(handover: Optional[Handover]) -> Optional[dict]:
+        if handover is None:
+            return None
+        return {
+            "final_number": handover.final_number,
+            "next_number": handover.next_number,
+            "created_at": handover.created_at,
+        }
 
     def hold_view(self, hold: Hold) -> dict:
         with self._transaction() as conn:
@@ -363,15 +457,27 @@ class Store:
             )
         ]
         latest = conn.execute("SELECT MAX(number) FROM segments").fetchone()[0]
+        handover = self.handover_row(conn)
+        old_final = handover.final_number if handover is not None else None
         # Numbers at or below the newest recorded segment should already exist;
-        # anything after it has simply not been recorded yet.
-        expected_end = min(hold.end, latest) if latest is not None else hold.start - 1
+        # anything after it has simply not been recorded yet.  After a handover
+        # the rule changes inside the old recorder's range: an absent number
+        # there is a still-backfillable old segment (the old entry accepts it
+        # while this hold stays active), hence "pending", not "missing".
+        if old_final is not None:
+            gap_upper = min(hold.end, max(latest if latest is not None else -1, old_final))
+        else:
+            gap_upper = min(hold.end, latest) if latest is not None else hold.start - 1
         present = set(stored)
-        missing = [
-            number
-            for number in range(hold.start, expected_end + 1)
-            if number not in present
-        ]
+        missing: list[int] = []
+        backfillable: list[int] = []
+        for number in range(hold.start, gap_upper + 1):
+            if number in present:
+                continue
+            if old_final is not None and number <= old_final:
+                backfillable.append(number)
+            else:
+                missing.append(number)
         ranges = union_ranges(self._ranges(conn))
         return {
             "id": hold.id,
@@ -380,9 +486,10 @@ class Store:
             "size": hold.size,
             "created_at": hold.created_at,
             "retained": len(stored),
-            "pending": hold.size - len(stored),
+            "pending": hold.size - len(stored) - len(missing),
             "missing": missing,
-            "complete": not missing and len(stored) == hold.size,
+            "backfillable": backfillable,
+            "complete": not missing and not backfillable and len(stored) == hold.size,
             "retained_ranges": ranges,
             "retained_segments": union_size(ranges),
             "slot_count": self.slot_count,
@@ -434,23 +541,43 @@ class Store:
                 oldest_available=row[0],
             )
         latest = conn.execute("SELECT MAX(number) FROM segments").fetchone()[0]
+        handover = Store._handover_row(conn)
+        old_final = handover.final_number if handover is not None else None
 
-        # Every number up to the newest recorded segment must still be present;
-        # a hole there means the segment was overwritten after recording.
-        upper = min(end, latest)
+        # After a handover, the old recorder's range is frozen: every absent
+        # number up to its final segment is an old segment that can only be
+        # backfilled through the old entry while an existing hold waits for it.
+        # A *new* hold must never claim such a gap.  Before any handover, only
+        # numbers up to the newest recorded segment can be holes.
+        if old_final is not None:
+            gap_upper = min(
+                end, max(latest if latest is not None else -1, old_final)
+            )
+        else:
+            gap_upper = min(end, latest)
         present = {
             row[0]
             for row in conn.execute(
                 "SELECT number FROM segments WHERE number BETWEEN ? AND ?",
-                (start, upper),
+                (start, gap_upper),
             )
         }
-        missing = [n for n in range(start, upper + 1) if n not in present]
+        missing = [n for n in range(start, gap_upper + 1) if n not in present]
         if missing:
+            if old_final is not None and any(n <= old_final for n in missing):
+                code = "range_missing_old"
+                message = (
+                    "the requested range covers old-recorder segments that are"
+                    " missing after the handover and can no longer be claimed by"
+                    " a new hold"
+                )
+            else:
+                code = "range_overwritten"
+                message = "segments inside the requested range have already been overwritten"
             raise ApiError(
                 409,
-                "range_overwritten",
-                "segments inside the requested range have already been overwritten",
+                code,
+                message,
                 start=start,
                 end=end,
                 missing=missing[:64],
@@ -500,6 +627,49 @@ class Store:
             conn.execute("DELETE FROM holds WHERE id = ?", (hold_id,))
 
     # ---------------------------------------------------------------- uploads
+
+    def legacy_precheck(self, number: int) -> None:
+        """Cheap checks for the old entry before an upload body is spooled.
+
+        The catalogue lock still re-validates everything at commit time; this
+        only avoids reading a body that is certain to be rejected.
+        """
+        if number < 0:
+            raise ApiError(422, "invalid_number", "segment number must be >= 0")
+        handover = self.handover()
+        if handover is not None and number > handover.final_number:
+            raise ApiError(
+                409,
+                "segment_beyond_handover_final",
+                f"the old entry only accepts segments up to the handover final"
+                f" number {handover.final_number}; use the new-recorder entry"
+                " with relative numbering from 0",
+                number=number,
+                handover_final=handover.final_number,
+            )
+        if handover is None:
+            oldest = self.oldest_segment()
+            if oldest is not None and number < oldest and self.segment(number) is None:
+                raise ApiError(
+                    409,
+                    "segment_already_overwritten",
+                    f"segment {number} predates the buffer window and was"
+                    " overwritten; the recorder must not go backwards",
+                    number=number,
+                    oldest_retained=oldest,
+                )
+
+    def new_recorder_number(self, relative: int) -> int:
+        """Map a new-recorder relative number (starting at 0) to a cache number."""
+        handover = self.handover()
+        if handover is None:
+            raise ApiError(
+                409,
+                "handover_not_recorded",
+                "the new-recorder entry is only available after a handover has"
+                " been registered",
+            )
+        return handover.next_number + relative
 
     def store_spool(self, number: int, chunks: Iterable[bytes]) -> tuple[Path, int, str]:
         """Write an upload body to a temporary file and hash it."""
@@ -552,12 +722,21 @@ class Store:
             tmp_path.unlink(missing_ok=True)
 
     def commit_upload(
-        self, number: int, tmp_path: Path, size: int, sha256: str
+        self,
+        number: int,
+        tmp_path: Path,
+        size: int,
+        sha256: str,
+        origin: str = "legacy",
     ) -> IngestOutcome:
-        """Commit a fully spooled segment file.  Takes ownership of ``tmp_path``."""
+        """Commit a fully spooled segment file.  Takes ownership of ``tmp_path``.
+
+        ``origin`` is ``"legacy"`` for the old recorder entry and
+        ``"new"`` for the independent new-recorder entry.
+        """
         tmp_path = Path(tmp_path)
         try:
-            result = self._commit_segment(number, tmp_path, size, sha256)
+            result = self._commit_segment(number, tmp_path, size, sha256, origin)
         finally:
             tmp_path.unlink(missing_ok=True)
         return result
@@ -575,20 +754,49 @@ class Store:
             os.close(fd)
 
     def _commit_segment(
-        self, number: int, tmp_path: Path, size: int, sha256: str
+        self,
+        number: int,
+        tmp_path: Path,
+        size: int,
+        sha256: str,
+        origin: str = "legacy",
     ) -> IngestOutcome:
         # Serialise the per-segment-number check with the hashing of a
         # concurrent duplicate upload, otherwise two writers could both pass it
         # and then contend for the node's single content file.
         with self._number_locks.acquire(number):
-            return self._commit_segment_locked(number, tmp_path, size, sha256)
+            return self._commit_segment_locked(number, tmp_path, size, sha256, origin)
 
     def _commit_segment_locked(
-        self, number: int, tmp_path: Path, size: int, sha256: str
+        self,
+        number: int,
+        tmp_path: Path,
+        size: int,
+        sha256: str,
+        origin: str = "legacy",
     ) -> IngestOutcome:
         victim: Optional[Segment] = None
         created: Optional[Segment] = None
         with self._transaction() as conn:
+            handover = self.handover_row(conn)
+            old_final = handover.final_number if handover is not None else None
+            if origin == "new" and handover is None:
+                raise ApiError(
+                    409,
+                    "handover_not_recorded",
+                    "the new-recorder entry is only available after a handover"
+                    " has been registered",
+                )
+            if origin == "legacy" and old_final is not None and number > old_final:
+                raise ApiError(
+                    409,
+                    "segment_beyond_handover_final",
+                    f"the old entry only accepts segments up to the handover"
+                    f" final number {old_final}; use the new-recorder entry",
+                    number=number,
+                    handover_final=old_final,
+                )
+
             existing = conn.execute(
                 "SELECT number, size, sha256, received_at FROM segments WHERE number = ?",
                 (number,),
@@ -608,15 +816,43 @@ class Store:
 
             oldest = conn.execute("SELECT MIN(number) FROM segments").fetchone()[0]
             if oldest is not None and number < oldest:
-                raise ApiError(
-                    409,
-                    "segment_already_overwritten",
-                    f"segment {number} predates the buffer window and was"
-                    " overwritten; the recorder must not go backwards",
-                    number=number,
-                    oldest_retained=oldest,
-                )
+                # After a handover the old entry may backfill a missing old
+                # segment that sits below the current window, but only while an
+                # active hold still waits for that exact number.  Everything
+                # else below the window stays permanently rejected.
+                waiting = self._ranges(conn)
+                if not (
+                    origin == "legacy"
+                    and old_final is not None
+                    and number <= old_final
+                    and _covered(waiting, number)
+                ):
+                    raise ApiError(
+                        409,
+                        "segment_already_overwritten",
+                        f"segment {number} predates the buffer window and was"
+                        " overwritten; the recorder must not go backwards",
+                        number=number,
+                        oldest_retained=oldest,
+                    )
 
+            if origin == "legacy" and old_final is not None and number <= old_final:
+                # Post-handover rule for the old entry: a *missing* old segment
+                # is accepted only while an active hold still waits for that
+                # number.  Already-recorded numbers were handled above by the
+                # duplicate/conflict rules, so reaching here means the number
+                # is absent -- reject it when no hold covers it, whether the
+                # gap sits below the window or beyond the newest recording.
+                if not _covered(self._ranges(conn), number):
+                    raise ApiError(
+                        409,
+                        "old_segment_not_held",
+                        f"old segment {number} is missing after the handover and"
+                        " no active hold is waiting for it; late old segments"
+                        " are only backfilled while a retention still needs them",
+                        number=number,
+                        handover_final=old_final,
+                    )
             count = int(conn.execute("SELECT COUNT(*) FROM segments").fetchone()[0])
             if count >= self.slot_count:
                 victim = self._oldest_unprotected(conn)
